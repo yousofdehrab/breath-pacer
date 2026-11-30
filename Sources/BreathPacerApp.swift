@@ -1,0 +1,726 @@
+//
+//  BreathPacerApp.swift
+//  Breath pacer with millisecond phase control and synthesized water cues.
+//
+//  SETUP (Xcode 16.3 or newer):
+//  1. File > New > Project > iOS > App. Interface: SwiftUI. Language: Swift.
+//  2. Delete the template's ContentView.swift.
+//  3. Replace the whole contents of the template's "...App.swift" file with this file.
+//  4. Target > Signing & Capabilities > + Capability > Background Modes,
+//     then tick "Audio, AirPlay, and Picture in Picture".
+//  5. Plug in the iPhone, pick it as the run destination, press Run.
+//
+
+import SwiftUI
+import AVFoundation
+import Charts
+
+// MARK: - Synth (runs on the audio thread, sample accurate)
+
+nonisolated final class BreathSynth: @unchecked Sendable {
+
+    // Parameters written by the UI. Durations are picked up at the start of each phase.
+    var inhaleMs = 4000.0
+    var holdInMs = 0.0
+    var exhaleMs = 6000.0
+    var holdOutMs = 0.0
+    var stretchPerCycleMs = 0.0     // added to the whole cycle after every breath
+    var maxStretch = 0.5            // cap, as a fraction of the starting cycle
+    var sessionLimitSec = 0.0       // 0 = no limit
+    var volume: Float = 0.8
+    var bubbleLevel: Float = 0.8
+    var droneLevel: Float = 0.4
+    var cuesOn = true
+    var sampleRate = 48000.0
+
+    // State read by the UI.
+    private(set) var running = false
+    private(set) var finished = false
+    private(set) var phase = 0          // 0 inhale, 1 hold in, 2 exhale, 3 hold out
+    private(set) var phaseLen = 1.0     // samples
+    private(set) var phasePos = 0.0     // samples
+    private(set) var cycles = 0
+    private(set) var elapsed = 0.0      // samples
+    private(set) var scale = 1.0
+
+    // DSP state.
+    private var rng: UInt32 = 0x1234ABCD
+    private var airG: Float = 0
+    private var waterG: Float = 0
+    private var bubG: Float = 0
+    private var volS: Float = 0
+    private var airFc: Float = 500
+    private var svfLow: Float = 0
+    private var svfBand: Float = 0
+    private var lp1: Float = 0
+    private var lp2: Float = 0
+    private var lpA: Float = 0.02
+    private var hp: Float = 0
+    private var lfo: Float = 0
+    private var splashEnv: Float = 0
+    private var plungeEnv: Float = 0
+    private var plungePhase: Float = 0
+    private var plungeFreq: Float = 85
+    private var bPhase = [Float](repeating: 0, count: 8)
+    private var bFreq = [Float](repeating: 0, count: 8)
+    private var bRise = [Float](repeating: 1, count: 8)
+    private var bAmp = [Float](repeating: 0, count: 8)
+    private var bDecay = [Float](repeating: 0, count: 8)
+    private var nextVoice = 0
+
+    func makeNode(format: AVAudioFormat) -> AVAudioSourceNode {
+        AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            self.render(Int(frameCount), abl)
+            return noErr
+        }
+    }
+
+    func start() {
+        running = false
+        finished = false
+        phase = 0
+        cycles = 0
+        elapsed = 0
+        scale = 1
+        phasePos = 0
+        phaseLen = duration(0)
+        splashEnv = cuesOn ? 1 : 0
+        running = true
+    }
+
+    func stop() {
+        running = false
+    }
+
+    private func duration(_ p: Int) -> Double {
+        let ms: Double
+        switch p {
+        case 0: ms = inhaleMs
+        case 1: ms = holdInMs
+        case 2: ms = exhaleMs
+        default: ms = holdOutMs
+        }
+        return ms * scale * sampleRate / 1000.0
+    }
+
+    private func advance() {
+        let previous = phase
+        var tries = 0
+        repeat {
+            phase = (phase + 1) % 4
+            if phase == 0 {
+                cycles += 1
+                let base = inhaleMs + holdInMs + exhaleMs + holdOutMs
+                if base > 0 {
+                    scale = 1 + min(Double(cycles) * stretchPerCycleMs / base, maxStretch)
+                }
+                if sessionLimitSec > 0 && elapsed >= sessionLimitSec * sampleRate {
+                    finished = true
+                    running = false
+                }
+            }
+            phaseLen = duration(phase)
+            tries += 1
+        } while phaseLen < 1 && tries < 4
+        phasePos = 0
+        if cuesOn && running {
+            if phase == 0 {
+                splashEnv = 1                       // surfacing
+            } else if previous == 0 {
+                plungeEnv = 1                       // going under
+                plungePhase = 0
+                plungeFreq = 220
+            }
+        }
+    }
+
+    @inline(__always) private func rand01() -> Float {
+        rng ^= rng << 13
+        rng ^= rng >> 17
+        rng ^= rng << 5
+        return Float(rng >> 8) / 16777216.0
+    }
+
+    private func nextSample() -> Float {
+        let sr = Float(sampleRate)
+        let twoPi = 2 * Float.pi
+        let p: Float = running ? Float(phasePos / max(phaseLen, 1)) : 0
+
+        var airT: Float = 0
+        var waterT: Float = 0
+        var bubT: Float = 0
+        var cut: Float = 180
+        if running {
+            switch phase {
+            case 0:
+                airT = 0.35 + 0.65 * sin(Float.pi * p)
+                airFc = 500 + 1100 * p
+            case 2:
+                waterT = 0.9
+                bubT = bubbleLevel
+                cut = 420
+            default:
+                waterT = droneLevel * 0.7
+            }
+        }
+        let k = 1 / (0.04 * sr)
+        airG += (airT - airG) * k
+        waterG += (waterT - waterG) * k
+        bubG += (bubT - bubG) * k
+        lpA += ((twoPi * cut / sr) - lpA) * k
+
+        let white = rand01() * 2 - 1
+
+        // Above water: breathy band of noise that opens up through the inhale.
+        let f = twoPi * airFc / sr
+        svfLow += f * svfBand
+        let high = white - svfLow - 0.7 * svfBand
+        svfBand += f * high
+        var out = (svfBand * 0.8 + white * 0.03) * airG
+
+        // Under water: muffled rumble with slow movement.
+        lp1 += lpA * (white - lp1)
+        lp2 += lpA * (lp1 - lp2)
+        lfo += twoPi * 0.23 / sr
+        if lfo > twoPi { lfo -= twoPi }
+        out += lp2 * 6 * (0.8 + 0.2 * sin(lfo)) * waterG
+
+        // Bubbles, only while exhaling.
+        if running && phase == 2 {
+            let rate = 22 * (1 - 0.55 * p) + 3
+            if rand01() < rate / sr {
+                let v = nextVoice
+                nextVoice = (nextVoice + 1) % 8
+                let r = rand01()
+                let dur = 0.025 + 0.07 * rand01()
+                bFreq[v] = 320 + r * r * 1500
+                bRise[v] = 1 + 0.7 / (dur * sr)
+                bDecay[v] = 1 - 3 / (dur * sr)
+                bAmp[v] = 0.12 + 0.25 * rand01()
+                bPhase[v] = 0
+            }
+        }
+        var bub: Float = 0
+        for v in 0..<8 where bAmp[v] > 0.0005 {
+            bPhase[v] += twoPi * bFreq[v] / sr
+            if bPhase[v] > twoPi { bPhase[v] -= twoPi }
+            bFreq[v] *= bRise[v]
+            bAmp[v] *= bDecay[v]
+            bub += sin(bPhase[v]) * bAmp[v]
+        }
+        out += bub * bubG
+
+        // Surfacing splash.
+        hp += 0.25 * (white - hp)
+        if splashEnv > 0.0005 {
+            out += (white - hp) * splashEnv * 0.3
+            splashEnv *= 1 - 1 / (0.12 * sr)
+        }
+
+        // Dive thump.
+        if plungeEnv > 0.0005 {
+            plungePhase += twoPi * plungeFreq / sr
+            if plungePhase > twoPi { plungePhase -= twoPi }
+            plungeFreq += (85 - plungeFreq) / (0.08 * sr)
+            out += sin(plungePhase) * plungeEnv * 0.5
+            plungeEnv *= 1 - 1 / (0.2 * sr)
+        }
+
+        if running {
+            phasePos += 1
+            elapsed += 1
+            if phasePos >= phaseLen { advance() }
+        }
+        return out
+    }
+
+    private func render(_ n: Int, _ abl: UnsafeMutableAudioBufferListPointer) {
+        guard abl.count > 0, let first = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+        for i in 0..<n {
+            volS += (volume - volS) * 0.002
+            let s = nextSample() * volS
+            first[i] = max(-1, min(1, s))
+        }
+        if abl.count > 1 {
+            for b in 1..<abl.count {
+                if let dst = abl[b].mData {
+                    memcpy(dst, first, n * MemoryLayout<Float>.size)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Session log
+
+struct SessionRecord: Codable, Identifiable {
+    var id = UUID()
+    var date: Date
+    var durationSec: Double
+    var breaths: Int
+    var inhaleMs: Double
+    var holdInMs: Double
+    var exhaleMs: Double
+    var holdOutMs: Double
+    var endScale: Double
+
+    var startCycleMs: Double { inhaleMs + holdInMs + exhaleMs + holdOutMs }
+    var endCycleMs: Double { startCycleMs * endScale }
+    var avgBpm: Double { durationSec > 0 ? Double(breaths) / (durationSec / 60) : 0 }
+}
+
+@MainActor
+final class SessionLog: ObservableObject {
+    @Published var records: [SessionRecord] = []
+    private let key = "sessionLog"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: key),
+           let decoded = try? JSONDecoder().decode([SessionRecord].self, from: data) {
+            records = decoded
+        }
+    }
+
+    func add(_ r: SessionRecord) {
+        records.append(r)
+        save()
+    }
+
+    func delete(_ r: SessionRecord) {
+        records.removeAll { $0.id == r.id }
+        save()
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+// MARK: - Player (settings + audio engine)
+
+@MainActor
+final class Player: ObservableObject {
+    let synth = BreathSynth()
+    private let engine = AVAudioEngine()
+    private var source: AVAudioSourceNode?
+    private var timer: Timer?
+    var onFinish: ((SessionRecord) -> Void)?
+
+    @Published var inhaleMs: Double { didSet { sync() } }
+    @Published var holdInMs: Double { didSet { sync() } }
+    @Published var exhaleMs: Double { didSet { sync() } }
+    @Published var holdOutMs: Double { didSet { sync() } }
+    @Published var stretchMs: Double { didSet { sync() } }
+    @Published var maxStretchPct: Double { didSet { sync() } }
+    @Published var sessionMin: Double { didSet { sync() } }
+    @Published var volume: Float { didSet { sync() } }
+    @Published var bubbleLevel: Float { didSet { sync() } }
+    @Published var droneLevel: Float { didSet { sync() } }
+    @Published var cuesOn: Bool { didSet { sync() } }
+
+    @Published var isRunning = false
+    @Published var phase = 0
+    @Published var progress = 0.0
+    @Published var remainingMs = 0.0
+    @Published var breaths = 0
+    @Published var elapsedSec = 0.0
+    @Published var currentCycleMs = 0.0
+    @Published var errorText: String?
+
+    init() {
+        let d = UserDefaults.standard
+        inhaleMs = d.object(forKey: "inhaleMs") as? Double ?? 4000
+        holdInMs = d.object(forKey: "holdInMs") as? Double ?? 0
+        exhaleMs = d.object(forKey: "exhaleMs") as? Double ?? 6000
+        holdOutMs = d.object(forKey: "holdOutMs") as? Double ?? 0
+        stretchMs = d.object(forKey: "stretchMs") as? Double ?? 0
+        maxStretchPct = d.object(forKey: "maxStretchPct") as? Double ?? 50
+        sessionMin = d.object(forKey: "sessionMin") as? Double ?? 10
+        volume = d.object(forKey: "volume") as? Float ?? 0.8
+        bubbleLevel = d.object(forKey: "bubbleLevel") as? Float ?? 0.8
+        droneLevel = d.object(forKey: "droneLevel") as? Float ?? 0.4
+        cuesOn = d.object(forKey: "cuesOn") as? Bool ?? true
+        sync()
+
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.resumeEngine() }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                if raw == AVAudioSession.InterruptionType.ended.rawValue { self?.resumeEngine() }
+            }
+        }
+    }
+
+    var baseCycleMs: Double {
+        max(200, inhaleMs) + max(0, holdInMs) + max(200, exhaleMs) + max(0, holdOutMs)
+    }
+
+    private func sync() {
+        synth.inhaleMs = max(200, inhaleMs)
+        synth.holdInMs = max(0, holdInMs)
+        synth.exhaleMs = max(200, exhaleMs)
+        synth.holdOutMs = max(0, holdOutMs)
+        synth.stretchPerCycleMs = max(0, stretchMs)
+        synth.maxStretch = max(0, maxStretchPct) / 100
+        synth.sessionLimitSec = max(0, sessionMin) * 60
+        synth.volume = volume
+        synth.bubbleLevel = bubbleLevel
+        synth.droneLevel = droneLevel
+        synth.cuesOn = cuesOn
+
+        let d = UserDefaults.standard
+        d.set(inhaleMs, forKey: "inhaleMs")
+        d.set(holdInMs, forKey: "holdInMs")
+        d.set(exhaleMs, forKey: "exhaleMs")
+        d.set(holdOutMs, forKey: "holdOutMs")
+        d.set(stretchMs, forKey: "stretchMs")
+        d.set(maxStretchPct, forKey: "maxStretchPct")
+        d.set(sessionMin, forKey: "sessionMin")
+        d.set(volume, forKey: "volume")
+        d.set(bubbleLevel, forKey: "bubbleLevel")
+        d.set(droneLevel, forKey: "droneLevel")
+        d.set(cuesOn, forKey: "cuesOn")
+    }
+
+    func start() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            // .mixWithOthers keeps music from other apps playing underneath the cues.
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if source == nil {
+                let sr = session.sampleRate > 0 ? session.sampleRate : 48000
+                synth.sampleRate = sr
+                guard let format = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else { return }
+                let node = synth.makeNode(format: format)
+                engine.attach(node)
+                engine.connect(node, to: engine.mainMixerNode, format: format)
+                source = node
+            }
+            if !engine.isRunning { try engine.start() }
+            synth.start()
+            isRunning = true
+            errorText = nil
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.tick() }
+            }
+            tick()
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        synth.stop()
+        isRunning = false
+        timer?.invalidate()
+        timer = nil
+
+        let seconds = synth.elapsed / synth.sampleRate
+        if synth.cycles >= 1 {
+            let record = SessionRecord(
+                date: Date(),
+                durationSec: seconds,
+                breaths: synth.cycles,
+                inhaleMs: synth.inhaleMs,
+                holdInMs: synth.holdInMs,
+                exhaleMs: synth.exhaleMs,
+                holdOutMs: synth.holdOutMs,
+                endScale: synth.scale
+            )
+            onFinish?(record)
+        }
+
+        Task {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if !self.isRunning {
+                self.engine.stop()
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
+        }
+    }
+
+    /// Makes a finished session's ending pace the new starting pattern.
+    func adopt(_ r: SessionRecord) {
+        inhaleMs = (r.inhaleMs * r.endScale).rounded()
+        holdInMs = (r.holdInMs * r.endScale).rounded()
+        exhaleMs = (r.exhaleMs * r.endScale).rounded()
+        holdOutMs = (r.holdOutMs * r.endScale).rounded()
+    }
+
+    private func resumeEngine() {
+        guard isRunning else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if !engine.isRunning { try? engine.start() }
+    }
+
+    private func tick() {
+        if synth.finished && isRunning {
+            stop()
+            return
+        }
+        phase = synth.phase
+        let len = max(synth.phaseLen, 1)
+        progress = min(1, synth.phasePos / len)
+        remainingMs = max(0, (len - synth.phasePos) / synth.sampleRate * 1000)
+        breaths = synth.cycles
+        elapsedSec = synth.elapsed / synth.sampleRate
+        currentCycleMs = baseCycleMs * synth.scale
+    }
+}
+
+// MARK: - UI
+
+@main
+struct BreathPacerApp: App {
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+        }
+    }
+}
+
+struct RootView: View {
+    @StateObject private var player = Player()
+    @StateObject private var log = SessionLog()
+
+    var body: some View {
+        TabView {
+            BreatheView()
+                .tabItem { Label("Breathe", systemImage: "wind") }
+            LogView()
+                .tabItem { Label("Progress", systemImage: "chart.line.uptrend.xyaxis") }
+        }
+        .environmentObject(player)
+        .environmentObject(log)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            player.onFinish = { record in log.add(record) }
+        }
+    }
+}
+
+func clock(_ seconds: Double) -> String {
+    let s = Int(seconds)
+    return String(format: "%d:%02d", s / 60, s % 60)
+}
+
+struct BreatheView: View {
+    @EnvironmentObject var player: Player
+    @State private var step = 100.0
+
+    private let names = ["Inhale", "Hold", "Exhale", "Hold"]
+    private let places = ["above water", "under water", "under water", "under water"]
+
+    private var orbScale: CGFloat {
+        guard player.isRunning else { return 0.45 }
+        switch player.phase {
+        case 0: return 0.45 + 0.55 * CGFloat(player.progress)
+        case 1: return 1.0
+        case 2: return 1.0 - 0.55 * CGFloat(player.progress)
+        default: return 0.45
+        }
+    }
+
+    private var orbColor: Color {
+        player.isRunning && player.phase == 0 ? Color.cyan : Color.blue
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(spacing: 10) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        Circle()
+                            .fill(orbColor.opacity(0.55))
+                            .scaleEffect(orbScale)
+                        VStack(spacing: 2) {
+                            Text(player.isRunning ? names[player.phase] : "Ready")
+                                .font(.title2.weight(.semibold))
+                            if player.isRunning {
+                                Text(places[player.phase])
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text("\(Int(player.remainingMs)) ms")
+                                    .font(.callout)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .frame(width: 220, height: 220)
+
+                    if player.isRunning {
+                        Text("\(clock(player.elapsedSec))  ·  \(player.breaths) breaths  ·  \(String(format: "%.2f", 60000 / max(player.currentCycleMs, 1))) per min")
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Button {
+                        if player.isRunning { player.stop() } else { player.start() }
+                    } label: {
+                        Text(player.isRunning ? "Stop" : "Start")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(player.isRunning ? .red : .blue)
+
+                    if let error = player.errorText {
+                        Text(error).font(.footnote).foregroundStyle(.red)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+
+            Section {
+                Picker("Step", selection: $step) {
+                    Text("1 ms").tag(1.0)
+                    Text("10 ms").tag(10.0)
+                    Text("100 ms").tag(100.0)
+                    Text("1 s").tag(1000.0)
+                }
+                .pickerStyle(.segmented)
+                MsRow(title: "Inhale", value: $player.inhaleMs, step: step, minValue: 200)
+                MsRow(title: "Hold full", value: $player.holdInMs, step: step, minValue: 0)
+                MsRow(title: "Exhale", value: $player.exhaleMs, step: step, minValue: 200)
+                MsRow(title: "Hold empty", value: $player.holdOutMs, step: step, minValue: 0)
+                LabeledContent("Cycle") {
+                    Text("\(Int(player.baseCycleMs)) ms  ·  \(String(format: "%.2f", 60000 / player.baseCycleMs)) per min")
+                        .monospacedDigit()
+                }
+            } header: {
+                Text("Pattern")
+            } footer: {
+                Text("Changes made while running apply from the next phase.")
+            }
+
+            Section {
+                MsRow(title: "Add per breath", value: $player.stretchMs, step: step, minValue: 0)
+                Stepper("Cap: +\(Int(player.maxStretchPct))%", value: $player.maxStretchPct, in: 0...300, step: 5)
+                Stepper(player.sessionMin > 0 ? "Session: \(Int(player.sessionMin)) min" : "Session: no limit",
+                        value: $player.sessionMin, in: 0...120, step: 1)
+            } header: {
+                Text("Gradual slowdown")
+            } footer: {
+                Text("Each breath gets this many ms longer, spread across all phases, until the cap. A timed session ends after the breath in progress.")
+            }
+
+            Section {
+                LevelRow(title: "Cue volume", value: $player.volume)
+                LevelRow(title: "Bubbles", value: $player.bubbleLevel)
+                LevelRow(title: "Hold drone", value: $player.droneLevel)
+                Toggle("Surface and dive cues", isOn: $player.cuesOn)
+            } header: {
+                Text("Sound")
+            } footer: {
+                Text("Cue volume is independent of your music. Cues keep playing with the screen locked or another app open.")
+            }
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+}
+
+struct MsRow: View {
+    let title: String
+    @Binding var value: Double
+    let step: Double
+    let minValue: Double
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+            Spacer()
+            Button {
+                value = max(minValue, value - step)
+            } label: {
+                Image(systemName: "minus.circle.fill").font(.title3)
+            }
+            .buttonStyle(.borderless)
+            TextField("0", value: $value, format: .number.grouping(.never))
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 70)
+            Text("ms").foregroundStyle(.secondary)
+            Button {
+                value = min(120000, value + step)
+            } label: {
+                Image(systemName: "plus.circle.fill").font(.title3)
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+}
+
+struct LevelRow: View {
+    let title: String
+    @Binding var value: Float
+
+    var body: some View {
+        HStack {
+            Text(title).frame(width: 100, alignment: .leading)
+            Slider(value: $value, in: 0...1)
+        }
+    }
+}
+
+struct LogView: View {
+    @EnvironmentObject var player: Player
+    @EnvironmentObject var log: SessionLog
+
+    var body: some View {
+        List {
+            if log.records.isEmpty {
+                Text("Finished sessions show up here.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Section("Breaths per minute") {
+                    Chart(log.records) { r in
+                        LineMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                        PointMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                    }
+                    .frame(height: 180)
+                    .padding(.vertical, 6)
+                }
+                Section("Sessions") {
+                    ForEach(log.records.reversed()) { r in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(r.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.subheadline.weight(.semibold))
+                            Text("\(clock(r.durationSec))  ·  \(r.breaths) breaths  ·  \(String(format: "%.2f", r.avgBpm)) per min")
+                                .font(.footnote)
+                                .monospacedDigit()
+                            Text("Cycle \(Int(r.startCycleMs)) ms to \(Int(r.endCycleMs)) ms")
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                            Button("Start next session from this ending pace") {
+                                player.adopt(r)
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.borderless)
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                log.delete(r)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
