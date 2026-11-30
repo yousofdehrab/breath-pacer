@@ -504,41 +504,182 @@ final class Player: ObservableObject {
     }
 }
 
-// MARK: - UI
+// MARK: - Night theme
 
-@main
-struct BreathPacerApp: App {
-    var body: some Scene {
-        WindowGroup {
-            RootView()
-        }
+enum Night {
+    static let bg0 = Color(red: 0.050, green: 0.035, blue: 0.030)
+    static let bg1 = Color(red: 0.095, green: 0.060, blue: 0.050)
+    static let card = Color(red: 0.125, green: 0.085, blue: 0.070)
+    static let line = Color(red: 0.24, green: 0.17, blue: 0.14)
+    static let text = Color(red: 0.96, green: 0.89, blue: 0.80)
+    static let dim = Color(red: 0.62, green: 0.52, blue: 0.44)
+    static let amber = Color(red: 1.0, green: 0.70, blue: 0.36)
+    static let ember = Color(red: 1.0, green: 0.48, blue: 0.28)
+
+    static var backdrop: some View {
+        LinearGradient(colors: [bg0, bg1], startPoint: .top, endPoint: .bottom).ignoresSafeArea()
     }
 }
 
-struct RootView: View {
-    @StateObject private var player = Player()
-    @StateObject private var log = SessionLog()
+struct Card<Content: View>: View {
+    let title: String?
+    let footer: String?
+    let content: Content
+
+    init(_ title: String? = nil, footer: String? = nil, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.footer = footer
+        self.content = content()
+    }
 
     var body: some View {
-        TabView {
-            BreatheView()
-                .tabItem { Label("Breathe", systemImage: "wind") }
-            LogView()
-                .tabItem { Label("Progress", systemImage: "chart.line.uptrend.xyaxis") }
+        VStack(alignment: .leading, spacing: 14) {
+            if let title {
+                Text(title.uppercased())
+                    .font(.caption.weight(.semibold))
+                    .tracking(2.5)
+                    .foregroundStyle(Night.dim)
+            }
+            content
+            if let footer {
+                Text(footer)
+                    .font(.footnote)
+                    .foregroundStyle(Night.dim)
+            }
         }
-        .environmentObject(player)
-        .environmentObject(log)
-        .preferredColorScheme(.dark)
-        .onAppear {
-            player.onFinish = { record in log.add(record) }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 22).fill(Night.card))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Night.line.opacity(0.6), lineWidth: 1))
+    }
+}
+
+/// Toggle drawn as one of the icon's glowing dots sliding along a track.
+struct DotToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack {
+            configuration.label.foregroundStyle(Night.text)
+            Spacer()
+            ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(configuration.isOn ? Night.amber.opacity(0.22) : Night.line)
+                    .frame(width: 52, height: 30)
+                Circle()
+                    .fill(configuration.isOn ? Night.amber : Night.dim)
+                    .frame(width: 22, height: 22)
+                    .padding(4)
+                    .shadow(color: configuration.isOn ? Night.amber.opacity(0.9) : .clear, radius: 7)
+            }
+            .animation(.easeInOut(duration: 0.25), value: configuration.isOn)
+            .contentShape(Rectangle())
+            .onTapGesture { configuration.isOn.toggle() }
         }
     }
 }
 
-func clock(_ seconds: Double) -> String {
-    let s = Int(seconds)
-    return String(format: "%d:%02d", s / 60, s % 60)
+/// Slider with a glowing dot for a knob.
+struct GlowSlider: View {
+    @Binding var value: Float
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 40)
+            let x = CGFloat(value) * (w - 24) + 12
+            ZStack(alignment: .leading) {
+                Capsule().fill(Night.line).frame(height: 4)
+                Capsule()
+                    .fill(LinearGradient(colors: [Night.ember, Night.amber], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(4, x), height: 4)
+                Circle()
+                    .fill(Night.text)
+                    .frame(width: 20, height: 20)
+                    .shadow(color: Night.amber.opacity(0.9), radius: 8)
+                    .offset(x: x - 10)
+            }
+            .frame(height: 32)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0).onChanged { g in
+                    value = Float(min(1, max(0, (g.location.x - 12) / (w - 24))))
+                }
+            )
+        }
+        .frame(height: 32)
+    }
 }
+
+struct RoundGlyph: View {
+    let name: String
+    var body: some View {
+        Image(systemName: name)
+            .font(.system(size: 13, weight: .bold))
+            .foregroundStyle(Night.amber)
+            .frame(width: 32, height: 32)
+            .background(Circle().fill(Night.amber.opacity(0.14)))
+    }
+}
+
+struct MsRow: View {
+    let title: String
+    @Binding var value: Double
+    let step: Double
+    let minValue: Double
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).foregroundStyle(Night.text)
+            Spacer()
+            Button { value = max(minValue, value - step) } label: { RoundGlyph(name: "minus") }
+                .buttonStyle(.plain)
+            TextField("0", value: $value, format: .number.grouping(.never))
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .foregroundStyle(Night.amber)
+                .frame(width: 62)
+            Text("ms").font(.footnote).foregroundStyle(Night.dim)
+            Button { value = min(120000, value + step) } label: { RoundGlyph(name: "plus") }
+                .buttonStyle(.plain)
+        }
+    }
+}
+
+struct StepRow: View {
+    let title: String
+    let display: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title).foregroundStyle(Night.text)
+            Spacer()
+            Button { value = max(range.lowerBound, value - step) } label: { RoundGlyph(name: "minus") }
+                .buttonStyle(.plain)
+            Text(display)
+                .monospacedDigit()
+                .foregroundStyle(Night.amber)
+                .frame(minWidth: 78)
+            Button { value = min(range.upperBound, value + step) } label: { RoundGlyph(name: "plus") }
+                .buttonStyle(.plain)
+        }
+    }
+}
+
+struct LevelRow: View {
+    let title: String
+    @Binding var value: Float
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title).foregroundStyle(Night.text).frame(width: 96, alignment: .leading)
+            GlowSlider(value: $value)
+        }
+    }
+}
+
+// MARK: - Wave particles
 
 /// Particles that drift in with the inhale and are drawn back with the exhale.
 /// Motion is velocity based and wraps around, so there is no "full" or "empty" state.
@@ -601,8 +742,9 @@ struct WaveField: View {
                            phase: synth.phase,
                            progress: min(1, synth.phasePos / len),
                            phaseSec: len / synth.sampleRate)
+                // Warm cream coming in, ember amber going out: no blue light at night.
                 let t = field.tint
-                let color = Color(red: 0.62 - 0.32 * t, green: 0.90 - 0.22 * t, blue: 1.0)
+                let color = Color(red: 1.0, green: 0.90 - 0.24 * t, blue: 0.74 - 0.40 * t)
                 let streak = abs(field.velocity) * Double(size.height) * 0.16
                 for p in field.particles {
                     let x = p.x * Double(size.width) + sin(p.w) * 5 * p.z
@@ -610,17 +752,61 @@ struct WaveField: View {
                     let h = p.r * 2 + streak * p.z
                     let rect = CGRect(x: x - p.r, y: y - h / 2, width: p.r * 2, height: h)
                     context.fill(Path(roundedRect: rect, cornerRadius: p.r),
-                                 with: .color(color.opacity(0.18 + 0.6 * p.z)))
+                                 with: .color(color.opacity(0.14 + 0.55 * p.z)))
                 }
             }
         }
         .background(
-            LinearGradient(colors: [Color(red: 0.02, green: 0.06, blue: 0.14),
-                                    Color(red: 0.03, green: 0.14, blue: 0.26)],
+            LinearGradient(colors: [Color(red: 0.045, green: 0.030, blue: 0.060),
+                                    Color(red: 0.100, green: 0.050, blue: 0.085),
+                                    Color(red: 0.200, green: 0.085, blue: 0.070)],
                            startPoint: .top, endPoint: .bottom)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Night.line.opacity(0.6), lineWidth: 1))
     }
+}
+
+// MARK: - UI
+
+@main
+struct BreathPacerApp: App {
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+        }
+    }
+}
+
+struct RootView: View {
+    @StateObject private var player = Player()
+    @StateObject private var log = SessionLog()
+
+    var body: some View {
+        TabView {
+            BreatheView()
+                .toolbarBackground(Night.bg1, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label("Breathe", systemImage: "water.waves") }
+            LogView()
+                .toolbarBackground(Night.bg1, for: .tabBar)
+                .toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label("Progress", systemImage: "chart.line.uptrend.xyaxis") }
+        }
+        .tint(Night.amber)
+        .fontDesign(.rounded)
+        .environmentObject(player)
+        .environmentObject(log)
+        .preferredColorScheme(.dark)
+        .onAppear {
+            player.onFinish = { record in log.add(record) }
+        }
+    }
+}
+
+func clock(_ seconds: Double) -> String {
+    let s = Int(seconds)
+    return String(format: "%d:%02d", s / 60, s % 60)
 }
 
 struct BreatheView: View {
@@ -628,142 +814,113 @@ struct BreatheView: View {
     @State private var step = 100.0
 
     private let names = ["Inhale", "Hold", "Exhale", "Hold"]
+    private let steps: [Double] = [1, 10, 100, 1000]
 
     var body: some View {
-        Form {
-            Section {
-                VStack(spacing: 10) {
-                    ZStack {
-                        WaveField(synth: player.synth)
-                        VStack(spacing: 2) {
-                            Text(player.isRunning ? names[player.phase] : "Ready")
-                                .font(.title2.weight(.semibold))
-                            if player.isRunning {
-                                Text("\(Int(player.remainingMs)) ms")
-                                    .font(.callout)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                            }
+        ScrollView {
+            VStack(spacing: 16) {
+                Text("MAWJ")
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .tracking(8)
+                    .foregroundStyle(Night.amber)
+                    .padding(.top, 6)
+
+                ZStack {
+                    WaveField(synth: player.synth)
+                    VStack(spacing: 4) {
+                        Text(player.isRunning ? names[player.phase] : "Ready")
+                            .font(.system(.title, design: .rounded).weight(.medium))
+                            .foregroundStyle(Night.text)
+                        if player.isRunning {
+                            Text("\(Int(player.remainingMs)) ms")
+                                .font(.callout)
+                                .monospacedDigit()
+                                .foregroundStyle(Night.text.opacity(0.7))
                         }
-                        .shadow(color: .black.opacity(0.6), radius: 6)
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 240)
-
-                    if player.isRunning {
-                        Text("\(clock(player.elapsedSec))  ·  \(player.breaths) breaths  ·  \(String(format: "%.2f", 60000 / max(player.currentCycleMs, 1))) per min")
-                            .font(.footnote)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        if player.isRunning { player.stop() } else { player.start() }
-                    } label: {
-                        Text(player.isRunning ? "Stop" : "Start")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(player.isRunning ? .red : .blue)
-
-                    if let error = player.errorText {
-                        Text(error).font(.footnote).foregroundStyle(.red)
-                    }
+                    .shadow(color: .black.opacity(0.7), radius: 8)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-            }
+                .frame(height: 300)
 
-            Section {
-                Picker("Step", selection: $step) {
-                    Text("1 ms").tag(1.0)
-                    Text("10 ms").tag(10.0)
-                    Text("100 ms").tag(100.0)
-                    Text("1 s").tag(1000.0)
-                }
-                .pickerStyle(.segmented)
-                MsRow(title: "Inhale", value: $player.inhaleMs, step: step, minValue: 200)
-                MsRow(title: "Hold full", value: $player.holdInMs, step: step, minValue: 0)
-                MsRow(title: "Exhale", value: $player.exhaleMs, step: step, minValue: 200)
-                MsRow(title: "Hold empty", value: $player.holdOutMs, step: step, minValue: 0)
-                LabeledContent("Cycle") {
-                    Text("\(Int(player.baseCycleMs)) ms  ·  \(String(format: "%.2f", 60000 / player.baseCycleMs)) per min")
+                if player.isRunning {
+                    Text("\(clock(player.elapsedSec))  ·  \(player.breaths) breaths  ·  \(String(format: "%.2f", 60000 / max(player.currentCycleMs, 1))) per min")
+                        .font(.footnote)
                         .monospacedDigit()
+                        .foregroundStyle(Night.dim)
                 }
-            } header: {
-                Text("Pattern")
-            } footer: {
-                Text("Changes made while running apply from the next phase.")
-            }
 
-            Section {
-                MsRow(title: "Add per breath", value: $player.stretchMs, step: step, minValue: 0)
-                Stepper("Cap: +\(Int(player.maxStretchPct))%", value: $player.maxStretchPct, in: 0...300, step: 5)
-                Stepper(player.sessionMin > 0 ? "Session: \(Int(player.sessionMin)) min" : "Session: no limit",
-                        value: $player.sessionMin, in: 0...120, step: 1)
-            } header: {
-                Text("Gradual slowdown")
-            } footer: {
-                Text("Each breath gets this many ms longer, spread across all phases, until the cap. A timed session ends after the breath in progress.")
-            }
+                Button {
+                    if player.isRunning { player.stop() } else { player.start() }
+                } label: {
+                    Text(player.isRunning ? "Stop" : "Start")
+                        .font(.headline)
+                        .foregroundStyle(player.isRunning ? Night.amber : Night.bg0)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                        .background(
+                            Capsule().fill(
+                                player.isRunning
+                                    ? LinearGradient(colors: [Night.amber.opacity(0.14), Night.amber.opacity(0.14)], startPoint: .leading, endPoint: .trailing)
+                                    : LinearGradient(colors: [Night.ember, Night.amber], startPoint: .leading, endPoint: .trailing)
+                            )
+                        )
+                        .shadow(color: Night.ember.opacity(player.isRunning ? 0 : 0.45), radius: 14)
+                }
+                .buttonStyle(.plain)
 
-            Section {
-                LevelRow(title: "Cue volume", value: $player.volume)
-                LevelRow(title: "Bubbles", value: $player.bubbleLevel)
-                LevelRow(title: "Sea bed", value: $player.droneLevel)
-                Toggle("Soft turn cues", isOn: $player.cuesOn)
-            } header: {
-                Text("Sound")
-            } footer: {
-                Text("Cue volume is independent of your music. Cues keep playing with the screen locked or another app open.")
+                if let error = player.errorText {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                }
+
+                Card("Pattern", footer: "Changes made while running apply from the next phase.") {
+                    HStack(spacing: 8) {
+                        ForEach(steps, id: \.self) { s in
+                            Button { step = s } label: {
+                                Text(s >= 1000 ? "1 s" : "\(Int(s)) ms")
+                                    .font(.footnote.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .foregroundStyle(step == s ? Night.amber : Night.dim)
+                                    .background(Capsule().fill(step == s ? Night.amber.opacity(0.2) : Night.line.opacity(0.5)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    MsRow(title: "Inhale", value: $player.inhaleMs, step: step, minValue: 200)
+                    MsRow(title: "Hold full", value: $player.holdInMs, step: step, minValue: 0)
+                    MsRow(title: "Exhale", value: $player.exhaleMs, step: step, minValue: 200)
+                    MsRow(title: "Hold empty", value: $player.holdOutMs, step: step, minValue: 0)
+                    HStack {
+                        Text("Cycle").foregroundStyle(Night.dim)
+                        Spacer()
+                        Text("\(Int(player.baseCycleMs)) ms  ·  \(String(format: "%.2f", 60000 / player.baseCycleMs)) per min")
+                            .monospacedDigit()
+                            .foregroundStyle(Night.text)
+                    }
+                    .font(.footnote)
+                }
+
+                Card("Gradual slowdown", footer: "Each breath gets this many ms longer, spread across all phases, until the cap. A timed session ends after the breath in progress.") {
+                    MsRow(title: "Add per breath", value: $player.stretchMs, step: step, minValue: 0)
+                    StepRow(title: "Cap", display: "+\(Int(player.maxStretchPct))%",
+                            value: $player.maxStretchPct, range: 0...300, step: 5)
+                    StepRow(title: "Session", display: player.sessionMin > 0 ? "\(Int(player.sessionMin)) min" : "no limit",
+                            value: $player.sessionMin, range: 0...120, step: 1)
+                }
+
+                Card("Sound", footer: "Cue volume is independent of your music. Cues keep playing with the screen locked or another app open.") {
+                    LevelRow(title: "Cue volume", value: $player.volume)
+                    LevelRow(title: "Bubbles", value: $player.bubbleLevel)
+                    LevelRow(title: "Sea bed", value: $player.droneLevel)
+                    Toggle("Soft turn cues", isOn: $player.cuesOn)
+                        .toggleStyle(DotToggleStyle())
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.interactively)
-    }
-}
-
-struct MsRow: View {
-    let title: String
-    @Binding var value: Double
-    let step: Double
-    let minValue: Double
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(title)
-            Spacer()
-            Button {
-                value = max(minValue, value - step)
-            } label: {
-                Image(systemName: "minus.circle.fill").font(.title3)
-            }
-            .buttonStyle(.borderless)
-            TextField("0", value: $value, format: .number.grouping(.never))
-                .keyboardType(.numberPad)
-                .multilineTextAlignment(.trailing)
-                .monospacedDigit()
-                .frame(width: 70)
-            Text("ms").foregroundStyle(.secondary)
-            Button {
-                value = min(120000, value + step)
-            } label: {
-                Image(systemName: "plus.circle.fill").font(.title3)
-            }
-            .buttonStyle(.borderless)
-        }
-    }
-}
-
-struct LevelRow: View {
-    let title: String
-    @Binding var value: Float
-
-    var body: some View {
-        HStack {
-            Text(title).frame(width: 100, alignment: .leading)
-            Slider(value: $value, in: 0...1)
-        }
+        .background(Night.backdrop)
     }
 }
 
@@ -772,47 +929,61 @@ struct LogView: View {
     @EnvironmentObject var log: SessionLog
 
     var body: some View {
-        List {
-            if log.records.isEmpty {
-                Text("Finished sessions show up here.")
-                    .foregroundStyle(.secondary)
-            } else {
-                Section("Breaths per minute") {
-                    Chart(log.records) { r in
-                        LineMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
-                        PointMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+        ScrollView {
+            VStack(spacing: 16) {
+                Text("PROGRESS")
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .tracking(8)
+                    .foregroundStyle(Night.amber)
+                    .padding(.top, 6)
+
+                if log.records.isEmpty {
+                    Card {
+                        Text("Finished sessions show up here.")
+                            .foregroundStyle(Night.dim)
                     }
-                    .frame(height: 180)
-                    .padding(.vertical, 6)
-                }
-                Section("Sessions") {
+                } else {
+                    Card("Breaths per minute") {
+                        Chart(log.records) { r in
+                            LineMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                            PointMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                        }
+                        .foregroundStyle(Night.amber)
+                        .frame(height: 180)
+                    }
                     ForEach(log.records.reversed()) { r in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(r.date.formatted(date: .abbreviated, time: .shortened))
-                                .font(.subheadline.weight(.semibold))
+                        Card {
+                            HStack {
+                                Text(r.date.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Night.text)
+                                Spacer()
+                                Button { log.delete(r) } label: {
+                                    Image(systemName: "trash").font(.footnote).foregroundStyle(Night.dim)
+                                }
+                                .buttonStyle(.plain)
+                            }
                             Text("\(clock(r.durationSec))  ·  \(r.breaths) breaths  ·  \(String(format: "%.2f", r.avgBpm)) per min")
                                 .font(.footnote)
                                 .monospacedDigit()
+                                .foregroundStyle(Night.text)
                             Text("Cycle \(Int(r.startCycleMs)) ms to \(Int(r.endCycleMs)) ms")
                                 .font(.footnote)
                                 .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Night.dim)
                             Button("Start next session from this ending pace") {
                                 player.adopt(r)
                             }
-                            .font(.footnote)
-                            .buttonStyle(.borderless)
-                        }
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                log.delete(r)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Night.amber)
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
         }
+        .background(Night.backdrop)
     }
 }
