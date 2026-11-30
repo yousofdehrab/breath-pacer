@@ -348,6 +348,7 @@ final class Player: ObservableObject {
     @Published var bubbleLevel: Float { didSet { sync() } }
     @Published var droneLevel: Float { didSet { sync() } }
     @Published var cuesOn: Bool { didSet { sync() } }
+    @Published var baselineBpm: Double { didSet { sync() } }
 
     @Published var isRunning = false
     @Published var phase = 0
@@ -371,6 +372,7 @@ final class Player: ObservableObject {
         bubbleLevel = d.object(forKey: "bubbleLevel") as? Float ?? 0.8
         droneLevel = d.object(forKey: "droneLevel") as? Float ?? 0.4
         cuesOn = d.object(forKey: "cuesOn") as? Bool ?? true
+        baselineBpm = d.object(forKey: "baselineBpm") as? Double ?? 0
         sync()
 
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -413,6 +415,7 @@ final class Player: ObservableObject {
         d.set(bubbleLevel, forKey: "bubbleLevel")
         d.set(droneLevel, forKey: "droneLevel")
         d.set(cuesOn, forKey: "cuesOn")
+        d.set(baselineBpm, forKey: "baselineBpm")
     }
 
     func start() {
@@ -501,6 +504,135 @@ final class Player: ObservableObject {
         breaths = synth.cycles
         elapsedSec = synth.elapsed / synth.sampleRate
         currentCycleMs = baseCycleMs * synth.scale
+    }
+}
+
+// MARK: - Microphone breath measurement
+
+struct BreathResult {
+    var breaths: Int
+    var periodMs: Double
+    var exhaleMs: Double
+    var inhaleMs: Double
+    var bpm: Double { periodMs > 0 ? 60000 / periodMs : 0 }
+}
+
+/// Listens to the microphone and keeps a smoothed loudness envelope.
+/// An exhale onto the mic shows up as a loud burst; the quiet gap between bursts is the inhale.
+nonisolated final class BreathMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let engine = AVAudioEngine()
+    private var env: [Float] = []
+    private var smooth: Float = 0
+    private var acc: Float = 0
+    private var accN = 0
+    private var hop = 512.0 / 48000.0
+    private var tapInstalled = false
+
+    func start() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.mixWithOthers, .defaultToSpeaker])
+        try session.setActive(true)
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw NSError(domain: "BreathMeter", code: 1, userInfo: [NSLocalizedDescriptionKey: "No microphone input available."])
+        }
+        lock.lock()
+        env.removeAll()
+        smooth = 0
+        acc = 0
+        accN = 0
+        hop = 512.0 / format.sampleRate
+        lock.unlock()
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            self.process(buffer)
+        }
+        tapInstalled = true
+        engine.prepare()
+        try engine.start()
+    }
+
+    func stop() {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        engine.stop()
+    }
+
+    func snapshot() -> (env: [Float], hop: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (env, hop)
+    }
+
+    private func process(_ buffer: AVAudioPCMBuffer) {
+        guard let ch = buffer.floatChannelData?[0] else { return }
+        let n = Int(buffer.frameLength)
+        lock.lock()
+        for j in 0..<n {
+            let v = ch[j]
+            acc += v * v
+            accN += 1
+            if accN == 512 {
+                let rms = (acc / 512).squareRoot()
+                smooth += (rms - smooth) * 0.08
+                env.append(smooth)
+                acc = 0
+                accN = 0
+            }
+        }
+        lock.unlock()
+    }
+
+    static func median(_ values: [Double]) -> Double {
+        let s = values.sorted()
+        guard !s.isEmpty else { return 0 }
+        return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+    }
+
+    /// Finds exhale bursts in the envelope. Returns how many were found and, with 3 or more, the timing.
+    static func analyze(_ env: [Float], hop: Double) -> (count: Int, result: BreathResult?) {
+        guard env.count > Int(2.0 / hop) else { return (0, nil) }
+        let sorted = env.sorted()
+        let floorLevel = sorted[Int(Double(sorted.count) * 0.10)]
+        let peak = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        guard peak > floorLevel * 2.5, peak > 0.002 else { return (0, nil) }
+        let on = floorLevel + 0.35 * (peak - floorLevel)
+        let off = floorLevel + 0.18 * (peak - floorLevel)
+
+        var raw: [(start: Int, end: Int)] = []
+        var start = -1
+        for (i, v) in env.enumerated() {
+            if start < 0 {
+                if v > on { start = i }
+            } else if v < off {
+                raw.append((start, i))
+                start = -1
+            }
+        }
+        // Join bursts split by a brief dip, then drop anything too short to be a breath.
+        var merged: [(start: Int, end: Int)] = []
+        let maxGap = Int(0.35 / hop)
+        for seg in raw {
+            if let last = merged.last, seg.start - last.end < maxGap {
+                merged[merged.count - 1].end = seg.end
+            } else {
+                merged.append(seg)
+            }
+        }
+        let segs = merged.filter { Double($0.end - $0.start) * hop >= 0.4 }
+        guard segs.count >= 3 else { return (segs.count, nil) }
+
+        var periods: [Double] = []
+        for i in 1..<segs.count {
+            periods.append(Double(segs[i].start - segs[i - 1].start) * hop * 1000)
+        }
+        let period = median(periods)
+        let exhale = median(segs.map { Double($0.end - $0.start) * hop * 1000 })
+        guard period >= 1500, period <= 40000, exhale < period else { return (segs.count, nil) }
+        return (segs.count, BreathResult(breaths: segs.count, periodMs: period, exhaleMs: exhale, inhaleMs: period - exhale))
     }
 }
 
@@ -812,6 +944,7 @@ func clock(_ seconds: Double) -> String {
 struct BreatheView: View {
     @EnvironmentObject var player: Player
     @State private var step = 100.0
+    @State private var showMeasure = false
 
     private let names = ["Inhale", "Hold", "Exhale", "Hold"]
     private let steps: [Double] = [1, 10, 100, 1000]
@@ -872,6 +1005,27 @@ struct BreatheView: View {
                     Text(error).font(.footnote).foregroundStyle(.red)
                 }
 
+                Card("Measure", footer: "Breathe onto the microphone to find your baseline, or to set a pace without touching the dials.") {
+                    if player.baselineBpm > 0 {
+                        HStack {
+                            Text("Baseline").foregroundStyle(Night.dim)
+                            Spacer()
+                            Text(String(format: "%.1f per min", player.baselineBpm))
+                                .monospacedDigit()
+                                .foregroundStyle(Night.text)
+                        }
+                    }
+                    Button { showMeasure = true } label: {
+                        Label("Measure with the microphone", systemImage: "mic.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Night.amber)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Capsule().fill(Night.amber.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 Card("Pattern", footer: "Changes made while running apply from the next phase.") {
                     HStack(spacing: 8) {
                         ForEach(steps, id: \.self) { s in
@@ -921,6 +1075,159 @@ struct BreatheView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .background(Night.backdrop)
+        .sheet(isPresented: $showMeasure) {
+            MeasureView().environmentObject(player)
+        }
+    }
+}
+
+struct MeasureView: View {
+    @EnvironmentObject var player: Player
+    @Environment(\.dismiss) private var dismiss
+    @State private var meter = BreathMeter()
+    @State private var recording = false
+    @State private var level: Float = 0
+    @State private var peak: Float = 0.01
+    @State private var detected = 0
+    @State private var elapsed = 0.0
+    @State private var result: BreathResult?
+    @State private var message: String?
+    private let ticker = Timer.publish(every: 0.15, on: .main, in: .common).autoconnect()
+    private let limitSec = 90.0
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Text("MEASURE")
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .tracking(8)
+                    .foregroundStyle(Night.amber)
+                    .padding(.top, 22)
+
+                Card(footer: "Hold the bottom edge of the phone a hand's width from your mouth. Breathe in quietly, breathe out onto the microphone. Five or more breaths gives a steadier reading.") {
+                    HStack(spacing: 6) {
+                        ForEach(0..<14, id: \.self) { i in
+                            let lit = recording && Float(i) / 14 < level / max(peak, 0.01)
+                            Circle()
+                                .fill(lit ? Night.amber : Night.line)
+                                .frame(maxWidth: .infinity)
+                                .aspectRatio(1, contentMode: .fit)
+                                .shadow(color: lit ? Night.amber.opacity(0.8) : .clear, radius: 5)
+                        }
+                    }
+                    HStack {
+                        Text(recording ? "\(detected) breaths heard" : "Not listening")
+                            .foregroundStyle(Night.text)
+                        Spacer()
+                        Text(clock(elapsed)).monospacedDigit().foregroundStyle(Night.dim)
+                    }
+                    Button {
+                        if recording { finish() } else { begin() }
+                    } label: {
+                        Text(recording ? "Done" : (result == nil ? "Start listening" : "Measure again"))
+                            .font(.headline)
+                            .foregroundStyle(Night.bg0)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Capsule().fill(LinearGradient(colors: [Night.ember, Night.amber], startPoint: .leading, endPoint: .trailing)))
+                    }
+                    .buttonStyle(.plain)
+                    if let message {
+                        Text(message).font(.footnote).foregroundStyle(Night.ember)
+                    }
+                }
+
+                if let r = result {
+                    Card("Result") {
+                        Text(String(format: "%.1f breaths per minute", r.bpm))
+                            .font(.system(.title2, design: .rounded).weight(.semibold))
+                            .foregroundStyle(Night.text)
+                        Text("In \(Int(r.inhaleMs)) ms  ·  out \(Int(r.exhaleMs)) ms  ·  from \(r.breaths) breaths")
+                            .font(.footnote)
+                            .monospacedDigit()
+                            .foregroundStyle(Night.dim)
+                        Button {
+                            player.baselineBpm = r.bpm
+                            dismiss()
+                        } label: {
+                            Text("Save as my baseline")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Night.amber)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Capsule().fill(Night.amber.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            player.inhaleMs = r.inhaleMs.rounded()
+                            player.exhaleMs = r.exhaleMs.rounded()
+                            player.holdInMs = 0
+                            player.holdOutMs = 0
+                            dismiss()
+                        } label: {
+                            Text("Use as my pace")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Night.amber)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Capsule().fill(Night.amber.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 24)
+        }
+        .background(Night.backdrop)
+        .fontDesign(.rounded)
+        .preferredColorScheme(.dark)
+        .onReceive(ticker) { _ in tick() }
+        .onDisappear { if recording { meter.stop() } }
+    }
+
+    private func begin() {
+        message = nil
+        result = nil
+        if player.isRunning { player.stop() }
+        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+            DispatchQueue.main.async {
+                guard granted else {
+                    message = "Microphone access is off. Allow it for MAWJ in Settings."
+                    return
+                }
+                do {
+                    try meter.start()
+                    peak = 0.01
+                    detected = 0
+                    elapsed = 0
+                    recording = true
+                } catch {
+                    message = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func tick() {
+        guard recording else { return }
+        let snap = meter.snapshot()
+        level = snap.env.last ?? 0
+        peak = max(peak * 0.999, level)
+        elapsed = Double(snap.env.count) * snap.hop
+        detected = BreathMeter.analyze(snap.env, hop: snap.hop).count
+        if elapsed >= limitSec { finish() }
+    }
+
+    private func finish() {
+        meter.stop()
+        recording = false
+        let snap = meter.snapshot()
+        let analysis = BreathMeter.analyze(snap.env, hop: snap.hop)
+        result = analysis.result
+        if analysis.result == nil {
+            message = "I couldn't pick out three clear breaths. Hold the microphone closer and breathe out onto it."
+        }
     }
 }
 
@@ -944,11 +1251,19 @@ struct LogView: View {
                     }
                 } else {
                     Card("Breaths per minute") {
-                        Chart(log.records) { r in
-                            LineMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
-                            PointMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                        Chart {
+                            ForEach(log.records) { r in
+                                LineMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                                    .foregroundStyle(Night.amber)
+                                PointMark(x: .value("Date", r.date), y: .value("Breaths per min", r.avgBpm))
+                                    .foregroundStyle(Night.amber)
+                            }
+                            if player.baselineBpm > 0 {
+                                RuleMark(y: .value("Baseline", player.baselineBpm))
+                                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                                    .foregroundStyle(Night.dim)
+                            }
                         }
-                        .foregroundStyle(Night.amber)
                         .frame(height: 180)
                     }
                     ForEach(log.records.reversed()) { r in

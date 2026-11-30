@@ -16,6 +16,7 @@ targets:
         CFBundleShortVersionString: "1.0"
         CFBundleVersion: "1"
         UIBackgroundModes: [audio]
+        NSMicrophoneUsageDescription: MAWJ listens to your breathing to measure your pace. Nothing is recorded or saved.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
