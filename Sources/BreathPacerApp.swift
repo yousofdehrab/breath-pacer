@@ -58,6 +58,10 @@ nonisolated final class BreathSynth: @unchecked Sendable {
     private var hp: Float = 0
     private var lfo: Float = 0
     private var splashEnv: Float = 0
+    private var splashAtk: Float = 0
+    private var plungeAtk: Float = 0
+    private var fizzG: Float = 0
+    private var fade: Float = 0
     private var plungeEnv: Float = 0
     private var plungePhase: Float = 0
     private var plungeFreq: Float = 85
@@ -86,6 +90,7 @@ nonisolated final class BreathSynth: @unchecked Sendable {
         phasePos = 0
         phaseLen = duration(0)
         splashEnv = cuesOn ? 1 : 0
+        splashAtk = 1
         running = true
     }
 
@@ -127,8 +132,10 @@ nonisolated final class BreathSynth: @unchecked Sendable {
         if cuesOn && running {
             if phase == 0 {
                 splashEnv = 1                       // surfacing
+                splashAtk = 1
             } else if previous == 0 {
                 plungeEnv = 1                       // going under
+                plungeAtk = 1
                 plungePhase = 0
                 plungeFreq = 220
             }
@@ -147,37 +154,57 @@ nonisolated final class BreathSynth: @unchecked Sendable {
         let twoPi = 2 * Float.pi
         let p: Float = running ? Float(phasePos / max(phaseLen, 1)) : 0
 
+        // Targets. The wave uses a raised-cosine envelope, so it eases in and out
+        // and is silent at both ends of the phase.
         var airT: Float = 0
         var waterT: Float = 0
         var bubT: Float = 0
+        var fizzT: Float = 0
         var cut: Float = 180
         if running {
             switch phase {
             case 0:
-                airT = 0.35 + 0.65 * sin(Float.pi * p)
-                airFc = 500 + 1100 * p
+                // Wave coming in: swells late, brightens as it arrives.
+                let w = powf(p, 1.4)
+                airT = 0.5 - 0.5 * cos(twoPi * w)
+                airFc = 300 + 1200 * (0.5 - 0.5 * cos(Float.pi * p))
+                waterT = droneLevel * 0.35
             case 2:
-                waterT = 0.9
-                bubT = bubbleLevel
+                // Wave pulled away: peaks early, darkens and fizzes out, with the
+                // underwater layer and bubbles underneath.
+                let w = powf(p, 0.7)
+                let h = 0.5 - 0.5 * cos(twoPi * w)
+                airT = h * 0.85
+                airFc = 1400 - 1150 * (0.5 - 0.5 * cos(Float.pi * p))
+                fizzT = h * (1 - p) * 0.12
+                waterT = 0.45 * h + droneLevel * 0.5
+                bubT = bubbleLevel * 0.6 * h
                 cut = 420
             default:
                 waterT = droneLevel * 0.7
             }
         }
-        let k = 1 / (0.04 * sr)
+        let k = 1 / (0.03 * sr)
+        let kSlow = 1 / (0.15 * sr)
         airG += (airT - airG) * k
-        waterG += (waterT - waterG) * k
-        bubG += (bubT - bubG) * k
-        lpA += ((twoPi * cut / sr) - lpA) * k
+        fizzG += (fizzT - fizzG) * k
+        waterG += (waterT - waterG) * kSlow
+        bubG += (bubT - bubG) * kSlow
+        lpA += ((twoPi * cut / sr) - lpA) * kSlow
+        fade += ((running ? 1 : 0) - fade) / (0.4 * sr)
 
         let white = rand01() * 2 - 1
 
-        // Above water: breathy band of noise that opens up through the inhale.
+        // Wave wash: broad filtered noise whose brightness follows the wave.
         let f = twoPi * airFc / sr
         svfLow += f * svfBand
-        let high = white - svfLow - 0.7 * svfBand
+        let high = white - svfLow - 1.0 * svfBand
         svfBand += f * high
-        var out = (svfBand * 0.8 + white * 0.03) * airG
+        var out = (svfLow * 1.4 + svfBand * 0.5) * airG
+
+        // Foam fizz as the wave drains back.
+        hp += 0.25 * (white - hp)
+        out += (white - hp) * fizzG
 
         // Under water: muffled rumble with slow movement.
         lp1 += lpA * (white - lp1)
@@ -211,11 +238,11 @@ nonisolated final class BreathSynth: @unchecked Sendable {
         }
         out += bub * bubG
 
-        // Surfacing splash.
-        hp += 0.25 * (white - hp)
+        // Soft surfacing cue (eased attack, slow decay).
         if splashEnv > 0.0005 {
-            out += (white - hp) * splashEnv * 0.3
-            splashEnv *= 1 - 1 / (0.12 * sr)
+            out += (white - hp) * splashEnv * (1 - splashAtk) * 0.16
+            splashEnv *= 1 - 1 / (0.25 * sr)
+            splashAtk *= 1 - 1 / (0.04 * sr)
         }
 
         // Dive thump.
@@ -223,8 +250,9 @@ nonisolated final class BreathSynth: @unchecked Sendable {
             plungePhase += twoPi * plungeFreq / sr
             if plungePhase > twoPi { plungePhase -= twoPi }
             plungeFreq += (85 - plungeFreq) / (0.08 * sr)
-            out += sin(plungePhase) * plungeEnv * 0.5
-            plungeEnv *= 1 - 1 / (0.2 * sr)
+            out += sin(plungePhase) * plungeEnv * (1 - plungeAtk) * 0.35
+            plungeEnv *= 1 - 1 / (0.3 * sr)
+            plungeAtk *= 1 - 1 / (0.04 * sr)
         }
 
         if running {
@@ -232,7 +260,7 @@ nonisolated final class BreathSynth: @unchecked Sendable {
             elapsed += 1
             if phasePos >= phaseLen { advance() }
         }
-        return out
+        return out * fade
     }
 
     private func render(_ n: Int, _ abl: UnsafeMutableAudioBufferListPointer) {
@@ -439,7 +467,7 @@ final class Player: ObservableObject {
         }
 
         Task {
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
             if !self.isRunning {
                 self.engine.stop()
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -512,51 +540,115 @@ func clock(_ seconds: Double) -> String {
     return String(format: "%d:%02d", s / 60, s % 60)
 }
 
+/// Particles that drift in with the inhale and are drawn back with the exhale.
+/// Motion is velocity based and wraps around, so there is no "full" or "empty" state.
+final class ParticleField {
+    struct Particle {
+        var x: Double
+        var y: Double
+        var z: Double
+        var r: Double
+        var w: Double
+    }
+    var particles: [Particle] = []
+    var velocity = 0.0      // screen heights per second, negative = coming in
+    var tint = 0.0          // 0 = incoming, 1 = receding
+    private var last: Date?
+
+    init() {
+        for _ in 0..<170 {
+            particles.append(Particle(x: .random(in: 0...1), y: .random(in: 0...1),
+                                      z: .random(in: 0.25...1), r: .random(in: 0.7...2.4),
+                                      w: .random(in: 0...6.28)))
+        }
+    }
+
+    func step(now: Date, running: Bool, phase: Int, progress: Double, phaseSec: Double) {
+        let dt = min(0.1, max(0, now.timeIntervalSince(last ?? now)))
+        last = now
+        var v = 0.0
+        if running && phaseSec > 0.05 {
+            // Sine-eased speed; every phase covers the same distance however long it lasts.
+            let shape = (Double.pi / 2) * sin(Double.pi * progress) / phaseSec
+            if phase == 0 { v = -0.4 * shape }
+            if phase == 2 { v = 0.4 * shape }
+        }
+        velocity = v
+        if running && (phase == 0 || phase == 2) {
+            let target = phase == 2 ? 1.0 : 0.0
+            tint += (target - tint) * min(1, dt * 2)
+        }
+        for i in particles.indices {
+            particles[i].y += v * dt * particles[i].z
+            particles[i].x += 0.006 * dt * particles[i].z
+            particles[i].w += dt * (0.5 + particles[i].z)
+            particles[i].y -= floor(particles[i].y)
+            particles[i].x -= floor(particles[i].x)
+        }
+    }
+}
+
+struct WaveField: View {
+    let synth: BreathSynth
+    @State private var field = ParticleField()
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            Canvas { context, size in
+                let len = max(synth.phaseLen, 1)
+                field.step(now: timeline.date,
+                           running: synth.running,
+                           phase: synth.phase,
+                           progress: min(1, synth.phasePos / len),
+                           phaseSec: len / synth.sampleRate)
+                let t = field.tint
+                let color = Color(red: 0.62 - 0.32 * t, green: 0.90 - 0.22 * t, blue: 1.0)
+                let streak = abs(field.velocity) * Double(size.height) * 0.16
+                for p in field.particles {
+                    let x = p.x * Double(size.width) + sin(p.w) * 5 * p.z
+                    let y = p.y * Double(size.height)
+                    let h = p.r * 2 + streak * p.z
+                    let rect = CGRect(x: x - p.r, y: y - h / 2, width: p.r * 2, height: h)
+                    context.fill(Path(roundedRect: rect, cornerRadius: p.r),
+                                 with: .color(color.opacity(0.18 + 0.6 * p.z)))
+                }
+            }
+        }
+        .background(
+            LinearGradient(colors: [Color(red: 0.02, green: 0.06, blue: 0.14),
+                                    Color(red: 0.03, green: 0.14, blue: 0.26)],
+                           startPoint: .top, endPoint: .bottom)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+    }
+}
+
 struct BreatheView: View {
     @EnvironmentObject var player: Player
     @State private var step = 100.0
 
     private let names = ["Inhale", "Hold", "Exhale", "Hold"]
-    private let places = ["above water", "under water", "under water", "under water"]
-
-    private var orbScale: CGFloat {
-        guard player.isRunning else { return 0.45 }
-        switch player.phase {
-        case 0: return 0.45 + 0.55 * CGFloat(player.progress)
-        case 1: return 1.0
-        case 2: return 1.0 - 0.55 * CGFloat(player.progress)
-        default: return 0.45
-        }
-    }
-
-    private var orbColor: Color {
-        player.isRunning && player.phase == 0 ? Color.cyan : Color.blue
-    }
 
     var body: some View {
         Form {
             Section {
                 VStack(spacing: 10) {
                     ZStack {
-                        Circle()
-                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-                        Circle()
-                            .fill(orbColor.opacity(0.55))
-                            .scaleEffect(orbScale)
+                        WaveField(synth: player.synth)
                         VStack(spacing: 2) {
                             Text(player.isRunning ? names[player.phase] : "Ready")
                                 .font(.title2.weight(.semibold))
                             if player.isRunning {
-                                Text(places[player.phase])
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
                                 Text("\(Int(player.remainingMs)) ms")
                                     .font(.callout)
                                     .monospacedDigit()
+                                    .foregroundStyle(.secondary)
                             }
                         }
+                        .shadow(color: .black.opacity(0.6), radius: 6)
                     }
-                    .frame(width: 220, height: 220)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 240)
 
                     if player.isRunning {
                         Text("\(clock(player.elapsedSec))  ·  \(player.breaths) breaths  ·  \(String(format: "%.2f", 60000 / max(player.currentCycleMs, 1))) per min")
@@ -619,8 +711,8 @@ struct BreatheView: View {
             Section {
                 LevelRow(title: "Cue volume", value: $player.volume)
                 LevelRow(title: "Bubbles", value: $player.bubbleLevel)
-                LevelRow(title: "Hold drone", value: $player.droneLevel)
-                Toggle("Surface and dive cues", isOn: $player.cuesOn)
+                LevelRow(title: "Sea bed", value: $player.droneLevel)
+                Toggle("Soft turn cues", isOn: $player.cuesOn)
             } header: {
                 Text("Sound")
             } footer: {
