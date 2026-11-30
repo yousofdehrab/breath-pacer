@@ -373,6 +373,10 @@ final class Player: ObservableObject {
         droneLevel = d.object(forKey: "droneLevel") as? Float ?? 0.4
         cuesOn = d.object(forKey: "cuesOn") as? Bool ?? true
         baselineBpm = d.object(forKey: "baselineBpm") as? Double ?? 0
+        if !d.bool(forKey: "migratedV2") {
+            bubbleLevel = 0
+            d.set(true, forKey: "migratedV2")
+        }
         sync()
 
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
@@ -401,7 +405,7 @@ final class Player: ObservableObject {
         synth.volume = volume
         synth.bubbleLevel = bubbleLevel
         synth.droneLevel = droneLevel
-        synth.cuesOn = cuesOn
+        synth.cuesOn = false   // turn cues removed: the wave itself marks the turn
 
         let d = UserDefaults.standard
         d.set(inhaleMs, forKey: "inhaleMs")
@@ -514,16 +518,20 @@ struct BreathResult {
     var periodMs: Double
     var exhaleMs: Double
     var inhaleMs: Double
+    var holdFullMs: Double
+    var holdEmptyMs: Double
     var bpm: Double { periodMs > 0 ? 60000 / periodMs : 0 }
 }
 
 /// Listens to the microphone and keeps a smoothed loudness envelope.
-/// An exhale onto the mic shows up as a loud burst; the quiet gap between bursts is the inhale.
+/// Air moving across the mic shows up as a burst, for exhales and inhales alike.
+/// The first burst is taken as an exhale and they alternate from there.
 nonisolated final class BreathMeter: @unchecked Sendable {
     private let lock = NSLock()
     private let engine = AVAudioEngine()
     private var env: [Float] = []
     private var smooth: Float = 0
+    private var primed = false
     private var acc: Float = 0
     private var accN = 0
     private var hop = 512.0 / 48000.0
@@ -541,6 +549,7 @@ nonisolated final class BreathMeter: @unchecked Sendable {
         lock.lock()
         env.removeAll()
         smooth = 0
+        primed = false
         acc = 0
         accN = 0
         hop = 512.0 / format.sampleRate
@@ -577,7 +586,8 @@ nonisolated final class BreathMeter: @unchecked Sendable {
             accN += 1
             if accN == 512 {
                 let rms = (acc / 512).squareRoot()
-                smooth += (rms - smooth) * 0.08
+                if !primed { smooth = rms; primed = true }
+                smooth += (rms - smooth) * 0.3
                 env.append(smooth)
                 acc = 0
                 accN = 0
@@ -592,29 +602,52 @@ nonisolated final class BreathMeter: @unchecked Sendable {
         return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
     }
 
-    /// Finds exhale bursts in the envelope. Returns how many were found and, with 3 or more, the timing.
-    static func analyze(_ env: [Float], hop: Double) -> (count: Int, result: BreathResult?) {
-        guard env.count > Int(2.0 / hop) else { return (0, nil) }
-        let sorted = env.sorted()
-        let floorLevel = sorted[Int(Double(sorted.count) * 0.10)]
-        let peak = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
-        guard peak > floorLevel * 2.5, peak > 0.002 else { return (0, nil) }
-        let on = floorLevel + 0.35 * (peak - floorLevel)
-        let off = floorLevel + 0.18 * (peak - floorLevel)
+    private static func split(_ env: [Float], _ a: Int, _ b: Int, _ edge: Int, _ out: inout [(start: Int, end: Int)]) {
+        if b - a > 2 * edge + 2 {
+            var lo = a + edge
+            for i in (a + edge)..<(b - edge) where env[i] < env[lo] { lo = i }
+            let leftMax = env[a..<lo].max() ?? 0
+            let rightMax = env[lo..<b].max() ?? 0
+            if env[lo] < 0.35 * min(leftMax, rightMax) {
+                split(env, a, lo, edge, &out)
+                split(env, lo, b, edge, &out)
+                return
+            }
+        }
+        out.append((start: a, end: b))
+    }
+
+    /// Finds bursts of airflow. `open` is true while the last burst is still going.
+    static func bursts(_ env: [Float], hop: Double) -> (segs: [(start: Int, end: Int)], open: Bool) {
+        let skip = Int(0.1 / hop)
+        guard env.count > Int(1.5 / hop) else { return ([], false) }
+        let sorted = env[skip...].sorted()
+        let preEnd = min(env.count, skip + Int(0.4 / hop))
+        let pre = env[skip..<preEnd].sorted()
+        let preMedian = pre[pre.count / 2]
+        // Noise floor: the quiet moment before the first breath, or the quietest 3 percent.
+        let floorLevel = max(min(sorted[Int(Double(sorted.count) * 0.03)], preMedian), 1e-5)
+        let peak = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.97))]
+        guard peak > floorLevel * 4, peak > 0.001 else { return ([], false) }
+        let on = floorLevel * 3
+        let off = floorLevel * 2
 
         var raw: [(start: Int, end: Int)] = []
         var start = -1
         for (i, v) in env.enumerated() {
+            if i < skip { continue }
             if start < 0 {
                 if v > on { start = i }
             } else if v < off {
-                raw.append((start, i))
+                raw.append((start: start, end: i))
                 start = -1
             }
         }
-        // Join bursts split by a brief dip, then drop anything too short to be a breath.
+        let open = start >= 0
+        if open { raw.append((start: start, end: env.count)) }
+
         var merged: [(start: Int, end: Int)] = []
-        let maxGap = Int(0.35 / hop)
+        let maxGap = Int(0.08 / hop)
         for seg in raw {
             if let last = merged.last, seg.start - last.end < maxGap {
                 merged[merged.count - 1].end = seg.end
@@ -622,17 +655,50 @@ nonisolated final class BreathMeter: @unchecked Sendable {
                 merged.append(seg)
             }
         }
-        let segs = merged.filter { Double($0.end - $0.start) * hop >= 0.4 }
-        guard segs.count >= 3 else { return (segs.count, nil) }
+        // A breath out running straight into a breath in shows as a deep dip: split there.
+        var pieces: [(start: Int, end: Int)] = []
+        let edge = Int(0.3 / hop)
+        for seg in merged { split(env, seg.start, seg.end, edge, &pieces) }
+        var kept: [(start: Int, end: Int)] = []
+        for (i, seg) in pieces.enumerated() {
+            let longEnough = Double(seg.end - seg.start) * hop >= 0.3
+            if longEnough || (open && i == pieces.count - 1) { kept.append(seg) }
+        }
+        return (kept, open)
+    }
+
+    /// Timing from alternating bursts: out, in, out, in. Needs two full breaths plus one more exhale.
+    static func analyze(_ env: [Float], hop: Double) -> BreathResult? {
+        let found = bursts(env, hop: hop)
+        let segs = found.open ? Array(found.segs.dropLast()) : found.segs
+        guard segs.count >= 5 else { return nil }
+        func ms(_ n: Int) -> Double { Double(n) * hop * 1000 }
 
         var periods: [Double] = []
-        for i in 1..<segs.count {
-            periods.append(Double(segs[i].start - segs[i - 1].start) * hop * 1000)
+        var outs: [Double] = []
+        var ins: [Double] = []
+        var emptyGaps: [Double] = []
+        var fullGaps: [Double] = []
+        for k in segs.indices {
+            let d = ms(segs[k].end - segs[k].start)
+            if k % 2 == 0 { outs.append(d) } else { ins.append(d) }
+            if k >= 2 && k % 2 == 0 { periods.append(ms(segs[k].start - segs[k - 2].start)) }
+            if k + 1 < segs.count {
+                let gap = ms(segs[k + 1].start - segs[k].end)
+                if k % 2 == 0 { emptyGaps.append(gap) } else { fullGaps.append(gap) }
+            }
         }
         let period = median(periods)
-        let exhale = median(segs.map { Double($0.end - $0.start) * hop * 1000 })
-        guard period >= 1500, period <= 40000, exhale < period else { return (segs.count, nil) }
-        return (segs.count, BreathResult(breaths: segs.count, periodMs: period, exhaleMs: exhale, inhaleMs: period - exhale))
+        var exhale = median(outs)
+        var inhale = median(ins)
+        var holdEmpty = median(emptyGaps)
+        var holdFull = median(fullGaps)
+        // A pause under 300 ms is just the turn of the breath, not a hold.
+        if holdEmpty < 300 { exhale += holdEmpty; holdEmpty = 0 }
+        if holdFull < 300 { inhale += holdFull; holdFull = 0 }
+        guard period >= 1500, period <= 90000 else { return nil }
+        return BreathResult(breaths: (segs.count + 1) / 2, periodMs: period, exhaleMs: exhale,
+                            inhaleMs: inhale, holdFullMs: holdFull, holdEmptyMs: holdEmpty)
     }
 }
 
@@ -1062,12 +1128,10 @@ struct BreatheView: View {
                             value: $player.sessionMin, range: 0...120, step: 1)
                 }
 
-                Card("Sound", footer: "Cue volume is independent of your music. Cues keep playing with the screen locked or another app open.") {
-                    LevelRow(title: "Cue volume", value: $player.volume)
-                    LevelRow(title: "Bubbles", value: $player.bubbleLevel)
+                Card("Sound", footer: "Volume sets all of MAWJ against your music or a call. Sea bed is the constant low room tone of the sea. Bubbles adds a bubble layer to the exhale and is off at zero.") {
+                    LevelRow(title: "Volume", value: $player.volume)
                     LevelRow(title: "Sea bed", value: $player.droneLevel)
-                    Toggle("Soft turn cues", isOn: $player.cuesOn)
-                        .toggleStyle(DotToggleStyle())
+                    LevelRow(title: "Bubbles", value: $player.bubbleLevel)
                 }
             }
             .padding(.horizontal, 16)
@@ -1089,6 +1153,7 @@ struct MeasureView: View {
     @State private var level: Float = 0
     @State private var peak: Float = 0.01
     @State private var detected = 0
+    @State private var heard = "Waiting for your first exhale"
     @State private var elapsed = 0.0
     @State private var result: BreathResult?
     @State private var message: String?
@@ -1104,7 +1169,7 @@ struct MeasureView: View {
                     .foregroundStyle(Night.amber)
                     .padding(.top, 22)
 
-                Card(footer: "Hold the bottom edge of the phone a hand's width from your mouth. Breathe in quietly, breathe out onto the microphone. Five or more breaths gives a steadier reading.") {
+                Card(footer: "Hold the phone upside down and breathe directly into the microphone, in and out. Start with an exhale. Even a soft breath registers, because the air itself moves the mic. Five or more breaths gives a steadier reading.") {
                     HStack(spacing: 6) {
                         ForEach(0..<14, id: \.self) { i in
                             let lit = recording && Float(i) / 14 < level / max(peak, 0.01)
@@ -1116,8 +1181,16 @@ struct MeasureView: View {
                         }
                     }
                     HStack {
-                        Text(recording ? "\(detected) breaths heard" : "Not listening")
-                            .foregroundStyle(Night.text)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(recording ? heard : "Not listening")
+                                .font(.headline)
+                                .foregroundStyle(Night.text)
+                            if recording {
+                                Text("\(detected) breaths heard")
+                                    .font(.footnote)
+                                    .foregroundStyle(Night.dim)
+                            }
+                        }
                         Spacer()
                         Text(clock(elapsed)).monospacedDigit().foregroundStyle(Night.dim)
                     }
@@ -1142,7 +1215,7 @@ struct MeasureView: View {
                         Text(String(format: "%.1f breaths per minute", r.bpm))
                             .font(.system(.title2, design: .rounded).weight(.semibold))
                             .foregroundStyle(Night.text)
-                        Text("In \(Int(r.inhaleMs)) ms  ·  out \(Int(r.exhaleMs)) ms  ·  from \(r.breaths) breaths")
+                        Text("Out \(Int(r.exhaleMs))  ·  hold \(Int(r.holdEmptyMs))  ·  in \(Int(r.inhaleMs))  ·  hold \(Int(r.holdFullMs)) ms")
                             .font(.footnote)
                             .monospacedDigit()
                             .foregroundStyle(Night.dim)
@@ -1161,8 +1234,8 @@ struct MeasureView: View {
                         Button {
                             player.inhaleMs = r.inhaleMs.rounded()
                             player.exhaleMs = r.exhaleMs.rounded()
-                            player.holdInMs = 0
-                            player.holdOutMs = 0
+                            player.holdInMs = r.holdFullMs.rounded()
+                            player.holdOutMs = r.holdEmptyMs.rounded()
                             dismiss()
                         } label: {
                             Text("Use as my pace")
@@ -1183,7 +1256,10 @@ struct MeasureView: View {
         .fontDesign(.rounded)
         .preferredColorScheme(.dark)
         .onReceive(ticker) { _ in tick() }
-        .onDisappear { if recording { meter.stop() } }
+        .onDisappear {
+            if recording { meter.stop() }
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 
     private func begin() {
@@ -1201,7 +1277,9 @@ struct MeasureView: View {
                     peak = 0.01
                     detected = 0
                     elapsed = 0
+                    heard = "Waiting for your first exhale"
                     recording = true
+                    UIApplication.shared.isIdleTimerDisabled = true   // keep the screen awake while listening
                 } catch {
                     message = error.localizedDescription
                 }
@@ -1215,7 +1293,15 @@ struct MeasureView: View {
         level = snap.env.last ?? 0
         peak = max(peak * 0.999, level)
         elapsed = Double(snap.env.count) * snap.hop
-        detected = BreathMeter.analyze(snap.env, hop: snap.hop).count
+        let found = BreathMeter.bursts(snap.env, hop: snap.hop)
+        detected = (found.segs.count + (found.open ? 0 : 1)) / 2
+        if found.segs.isEmpty {
+            heard = "Waiting for your first exhale"
+        } else if found.open {
+            heard = (found.segs.count - 1) % 2 == 0 ? "Out" : "In"
+        } else {
+            heard = "Pause"
+        }
         if elapsed >= limitSec { finish() }
     }
 
@@ -1223,10 +1309,10 @@ struct MeasureView: View {
         meter.stop()
         recording = false
         let snap = meter.snapshot()
-        let analysis = BreathMeter.analyze(snap.env, hop: snap.hop)
-        result = analysis.result
-        if analysis.result == nil {
-            message = "I couldn't pick out three clear breaths. Hold the microphone closer and breathe out onto it."
+        UIApplication.shared.isIdleTimerDisabled = false
+        result = BreathMeter.analyze(snap.env, hop: snap.hop)
+        if result == nil {
+            message = "I need at least two full breaths and a third exhale. Breathe straight into the microphone and start with an exhale."
         }
     }
 }
