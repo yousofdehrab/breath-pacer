@@ -29,6 +29,7 @@ nonisolated final class BreathSynth: @unchecked Sendable {
     var sessionLimitSec = 0.0       // 0 = no limit
     var volume: Float = 0.8
     var bubbleLevel: Float = 0.8
+    var muffle: Float = 0          // 0 = open air, 1 = deep under water
     var droneLevel: Float = 0.4
     var cuesOn = true
     var sampleRate = 48000.0
@@ -62,6 +63,9 @@ nonisolated final class BreathSynth: @unchecked Sendable {
     private var plungeAtk: Float = 0
     private var fizzG: Float = 0
     private var fade: Float = 0
+    private var mufS: Float = 0
+    private var uw1: Float = 0
+    private var uw2: Float = 0
     private var plungeEnv: Float = 0
     private var plungePhase: Float = 0
     private var plungeFreq: Float = 85
@@ -260,7 +264,12 @@ nonisolated final class BreathSynth: @unchecked Sendable {
             elapsed += 1
             if phasePos >= phaseLen { advance() }
         }
-        return out * fade
+        // Underwater: a smooth low-pass over the whole mix, with gain made up for what it removes.
+        mufS += (muffle - mufS) * kSlow
+        let aU = 1 - expf(-twoPi * 9000 * powf(0.033, mufS) / sr)
+        uw1 += aU * (out - uw1)
+        uw2 += aU * (uw1 - uw2)
+        return uw2 * (1 + 1.5 * mufS) * fade
     }
 
     private func render(_ n: Int, _ abl: UnsafeMutableAudioBufferListPointer) {
@@ -346,6 +355,7 @@ final class Player: ObservableObject {
     @Published var sessionMin: Double { didSet { sync() } }
     @Published var volume: Float { didSet { sync() } }
     @Published var bubbleLevel: Float { didSet { sync() } }
+    @Published var muffle: Float { didSet { sync() } }
     @Published var droneLevel: Float { didSet { sync() } }
     @Published var cuesOn: Bool { didSet { sync() } }
     @Published var baselineBpm: Double { didSet { sync() } }
@@ -370,6 +380,7 @@ final class Player: ObservableObject {
         sessionMin = d.object(forKey: "sessionMin") as? Double ?? 10
         volume = d.object(forKey: "volume") as? Float ?? 0.8
         bubbleLevel = d.object(forKey: "bubbleLevel") as? Float ?? 0.8
+        muffle = d.object(forKey: "muffle") as? Float ?? 0.4
         droneLevel = d.object(forKey: "droneLevel") as? Float ?? 0.4
         cuesOn = d.object(forKey: "cuesOn") as? Bool ?? true
         baselineBpm = d.object(forKey: "baselineBpm") as? Double ?? 0
@@ -403,7 +414,8 @@ final class Player: ObservableObject {
         synth.maxStretch = max(0, maxStretchPct) / 100
         synth.sessionLimitSec = max(0, sessionMin) * 60
         synth.volume = volume
-        synth.bubbleLevel = bubbleLevel
+        synth.bubbleLevel = 0   // bubbles replaced by the underwater control
+        synth.muffle = muffle
         synth.droneLevel = droneLevel
         synth.cuesOn = false   // turn cues removed: the wave itself marks the turn
 
@@ -417,6 +429,7 @@ final class Player: ObservableObject {
         d.set(sessionMin, forKey: "sessionMin")
         d.set(volume, forKey: "volume")
         d.set(bubbleLevel, forKey: "bubbleLevel")
+        d.set(muffle, forKey: "muffle")
         d.set(droneLevel, forKey: "droneLevel")
         d.set(cuesOn, forKey: "cuesOn")
         d.set(baselineBpm, forKey: "baselineBpm")
@@ -1128,10 +1141,10 @@ struct BreatheView: View {
                             value: $player.sessionMin, range: 0...120, step: 1)
                 }
 
-                Card("Sound", footer: "Volume sets all of MAWJ against your music or a call. Sea bed is the constant low room tone of the sea. Bubbles adds a bubble layer to the exhale and is off at zero.") {
+                Card("Sound", footer: "Volume sets all of MAWJ against your music or a call. Sea bed is the constant low room tone of the sea. Underwater muffles everything, from open air on the left to deep under water on the right.") {
                     LevelRow(title: "Volume", value: $player.volume)
                     LevelRow(title: "Sea bed", value: $player.droneLevel)
-                    LevelRow(title: "Bubbles", value: $player.bubbleLevel)
+                    LevelRow(title: "Underwater", value: $player.muffle)
                 }
             }
             .padding(.horizontal, 16)
